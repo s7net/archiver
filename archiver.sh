@@ -882,6 +882,163 @@ split_file() {
 }
 
 # ============================================================
+#  I/O THROTTLING & PROCESS PRIORITY (cPanel / Jailed-shell safe)
+# ============================================================
+
+# _run_low_prio <command...>
+# Runs command with lowest CPU and I/O priority without stalling.
+# Uses 'nice -n 19' and Best-Effort lowest priority ('ionice -c 2 -n 7').
+# Does NOT use idle class (-c 3) because:
+#   1. Idle class requires root/capabilities and fails in unprivileged jailed shells.
+#   2. Idle class can cause starvation / freeze backups on busy systems.
+_run_low_prio() {
+    local prefix=()
+    if command -v nice >/dev/null 2>&1; then
+        prefix+=(nice -n 19)
+    fi
+    if command -v ionice >/dev/null 2>&1; then
+        # Test if ionice works without error in current unprivileged environment
+        if ionice -c 2 -n 7 true 2>/dev/null; then
+            prefix+=(ionice -c 2 -n 7)
+        fi
+    fi
+    "${prefix[@]}" "$@"
+}
+
+# _parse_rate_to_bytes <spec> -> bytes/sec
+_parse_rate_to_bytes() {
+    local val="${1:-10M}"
+    val=$(echo "$val" | tr "[:upper:]" "[:lower:]" | tr -d " ")
+    case "$val" in
+        0|none|off|unlimited) echo 0 ;;
+        *gb) local num="${val%gb}"; echo $(( num * 1024 * 1024 * 1024 )) ;;
+        *g)  local num="${val%g}";  echo $(( num * 1024 * 1024 * 1024 )) ;;
+        *mb) local num="${val%mb}"; echo $(( num * 1024 * 1024 )) ;;
+        *m)  local num="${val%m}";  echo $(( num * 1024 * 1024 )) ;;
+        *kb) local num="${val%kb}"; echo $(( num * 1024 )) ;;
+        *k)  local num="${val%k}";  echo $(( num * 1024 )) ;;
+        *)
+            if [[ "$val" =~ ^[0-9]+$ ]]; then
+                echo "$val"
+            else
+                echo 10485760 # Default 10 MB/s
+            fi
+            ;;
+    esac
+}
+
+# get_io_limit [config_file]
+# Resolution order: config profile -> global settings -> ARCHIVER_IO_LIMIT env -> 10M
+get_io_limit() {
+    local config="${1:-}"
+    local limit=""
+    if [[ -n "$config" && -f "$config" ]]; then
+        limit=$(cfg_get "$config" IO_LIMIT "")
+    fi
+    if [[ -z "$limit" ]]; then
+        limit=$(settings_get IO_LIMIT "")
+    fi
+    if [[ -z "$limit" ]]; then
+        limit="${ARCHIVER_IO_LIMIT:-10M}"
+    fi
+    echo "$limit"
+}
+
+# throttle_stream [rate_spec]
+# Standard pipeline throttle designed to work in cPanel jailed shells (CageFS/jailshell)
+# Fallbacks: pv -> perl (standard on cPanel) -> python3/python -> php -> unthrottled
+throttle_stream() {
+    local rate_spec="${1:-10M}"
+    local rate_bytes
+    rate_bytes=$(_parse_rate_to_bytes "$rate_spec")
+
+    if (( rate_bytes <= 0 )); then
+        cat
+        return
+    fi
+
+    # 1. pv if available
+    if command -v pv >/dev/null 2>&1; then
+        pv -q -L "$rate_bytes"
+        return
+    fi
+
+    # 2. Perl (Standard & ubiquitous on every cPanel server)
+    if command -v perl >/dev/null 2>&1; then
+        perl -e '
+            use strict;
+            use Time::HiRes qw(time sleep);
+            my $rate = $ARGV[0] + 0;
+            my $chunk = 65536;
+            my ($buf, $bytes);
+            my $start = time();
+            my $total = 0;
+            binmode(STDIN); binmode(STDOUT);
+            while (($bytes = read(STDIN, $buf, $chunk)) > 0) {
+                print $buf;
+                $total += $bytes;
+                my $expected = $total / $rate;
+                my $diff = $expected - (time() - $start);
+                sleep($diff) if $diff > 0;
+            }
+        ' "$rate_bytes"
+        return
+    fi
+
+    # 3. Python (Python 3 or Python 2)
+    local py_cmd=""
+    if command -v python3 >/dev/null 2>&1; then
+        py_cmd="python3"
+    elif command -v python >/dev/null 2>&1; then
+        py_cmd="python"
+    fi
+
+    if [[ -n "$py_cmd" ]]; then
+        "$py_cmd" -c '
+import sys, time
+rate = float(sys.argv[1])
+chunk = 65536
+total = 0
+start = time.time()
+stdin_b = getattr(sys.stdin, "buffer", sys.stdin)
+stdout_b = getattr(sys.stdout, "buffer", sys.stdout)
+while True:
+    buf = stdin_b.read(chunk)
+    if not buf:
+        break
+    stdout_b.write(buf)
+    total += len(buf)
+    diff = (total / rate) - (time.time() - start)
+    if diff > 0:
+        time.sleep(diff)
+' "$rate_bytes"
+        return
+    fi
+
+    # 4. PHP (Standard on web hosting / cPanel)
+    if command -v php >/dev/null 2>&1; then
+        php -r '
+            $rate = (float)$argv[1];
+            $chunk = 65536;
+            $start = microtime(true);
+            $total = 0;
+            while (!feof(STDIN)) {
+                $buf = fread(STDIN, $chunk);
+                if ($buf === false || $buf === "") break;
+                fwrite(STDOUT, $buf);
+                $total += strlen($buf);
+                $diff = ($total / $rate) - (microtime(true) - $start);
+                if ($diff > 0) usleep((int)($diff * 1000000));
+            }
+        ' "$rate_bytes"
+        return
+    fi
+
+    # 5. Fallback: pass-through if no scripting engine exists
+    cat
+}
+
+# ============================================================
 #  COMPRESSION
 # ============================================================
 
@@ -899,7 +1056,11 @@ tar_create() {
     local out="$1" comp="$2" basedir="$3"; shift 3
     local level
     level=$(compression_level "$comp")
-    GZIP="$level" tar czf "$out" -C "$basedir" "$@" 2>/dev/null
+    local io_limit
+    io_limit=$(get_io_limit "${config:-}")
+    ( _run_low_prio tar -cf - -C "$basedir" "$@" 2>/dev/null ) \
+        | throttle_stream "$io_limit" \
+        | GZIP="$level" gzip -c > "$out"
 }
 
 # tar_verify <archive.tar.gz> -> 0 if listing succeeds
@@ -1589,7 +1750,7 @@ run_db_backup() {
     } > "$cnf"
 
     local dump_ok=true
-    mysqldump --defaults-extra-file="$cnf" \
+    _run_low_prio mysqldump --defaults-extra-file="$cnf" \
               --single-transaction --quick \
               --routines --triggers --events \
               "$db_name" > "$sql_file" 2>"$work_dir/mysqldump.err" || dump_ok=false
@@ -1598,7 +1759,7 @@ run_db_backup() {
     if [[ "$dump_ok" == "false" ]] && grep -qiE "(Access denied.*EVENT|SHOW EVENTS)" "$work_dir/mysqldump.err" 2>/dev/null; then
         log_warn "User lacks EVENT privilege; retrying mysqldump without --events..."
         dump_ok=true
-        mysqldump --defaults-extra-file="$cnf" \
+        _run_low_prio mysqldump --defaults-extra-file="$cnf" \
                   --single-transaction --quick \
                   --routines --triggers \
                   "$db_name" > "$sql_file" 2>"$work_dir/mysqldump.err" || dump_ok=false
@@ -1698,7 +1859,7 @@ run_postgres_backup() {
     echo "${db_host}:${db_port}:${db_name}:${db_user}:${db_pass}" > "$pgpass"
 
     local dump_ok=true
-    PGPASSFILE="$pgpass" pg_dump \
+    PGPASSFILE="$pgpass" _run_low_prio pg_dump \
         -h "$db_host" \
         -p "$db_port" \
         -U "$db_user" \
@@ -1790,7 +1951,7 @@ run_sqlite_backup() {
 
     log_info "SQLite online backup: $db_path"
 
-    if ! sqlite3 "$db_path" ".backup '${backup_db}'" 2>"$work_dir/sqlite.err"; then
+    if ! _run_low_prio sqlite3 "$db_path" ".backup '${backup_db}'" 2>"$work_dir/sqlite.err"; then
         log_error "sqlite3 .backup failed: $(tail -n1 "$work_dir/sqlite.err" 2>/dev/null)"
         rm -rf "$work_dir"
         return 1
@@ -1887,15 +2048,28 @@ run_files_backup() {
         IFS="$IFS_SAVE"
     fi
 
-    local tar_rc=0
+    local io_limit
+    io_limit=$(get_io_limit "$config")
+
+    local pipestatus=()
     if (( ${#exclude_args[@]} > 0 )); then
-        GZIP="$level" tar czf "$full_path" "${exclude_args[@]}" -C "$src_dir" "$src_base" -C "$work_dir" "backup-info.txt" 2>"$work_dir/tar.err" || tar_rc=$?
+        ( _run_low_prio tar -cf - "${exclude_args[@]}" -C "$src_dir" "$src_base" -C "$work_dir" "backup-info.txt" 2>"$work_dir/tar.err" ) \
+            | throttle_stream "$io_limit" \
+            | GZIP="$level" gzip -c > "$full_path"
+        pipestatus=("${PIPESTATUS[@]}")
     else
-        GZIP="$level" tar czf "$full_path" -C "$src_dir" "$src_base" -C "$work_dir" "backup-info.txt" 2>"$work_dir/tar.err" || tar_rc=$?
+        ( _run_low_prio tar -cf - -C "$src_dir" "$src_base" -C "$work_dir" "backup-info.txt" 2>"$work_dir/tar.err" ) \
+            | throttle_stream "$io_limit" \
+            | GZIP="$level" gzip -c > "$full_path"
+        pipestatus=("${PIPESTATUS[@]}")
     fi
 
+    local tar_rc="${pipestatus[0]:-0}"
+    local throttle_rc="${pipestatus[1]:-0}"
+    local gzip_rc="${pipestatus[2]:-0}"
+
     # In GNU tar, exit code 1 means "file changed as we read it" (warning, not fatal)
-    if (( tar_rc > 1 )); then
+    if (( gzip_rc != 0 || throttle_rc != 0 || tar_rc > 1 )); then
         log_error "tar failed for $src_path (exit $tar_rc): $(tail -n1 "$work_dir/tar.err" 2>/dev/null)"
         rm -rf "$work_dir"
         rm -f "$full_path"
@@ -3073,13 +3247,30 @@ cmd_doctor() {
     done
 
     # Optional tools
-    for tool in openssl sqlite3 mysqldump mysql pg_dump psql flock crontab; do
+    for tool in openssl sqlite3 mysqldump mysql pg_dump psql flock crontab nice ionice pv; do
         if command -v "$tool" &>/dev/null; then
             _doctor_check "$tool" "PASS"
         else
             _doctor_check "$tool" "WARN" "(not found, optional)"
         fi
     done
+
+    # I/O Throttling engine check
+    local io_engine="none"
+    if command -v pv >/dev/null 2>&1; then
+        io_engine="pv"
+    elif command -v perl >/dev/null 2>&1; then
+        io_engine="perl"
+    elif command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
+        io_engine="python"
+    elif command -v php >/dev/null 2>&1; then
+        io_engine="php"
+    fi
+    if [[ "$io_engine" != "none" ]]; then
+        _doctor_check "I/O Throttling" "PASS" "($io_engine, limit: $(get_io_limit))"
+    else
+        _doctor_check "I/O Throttling" "WARN" "(no pv/perl/python/php found; will run unthrottled)"
+    fi
 
     # Disk space
     local free
