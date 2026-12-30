@@ -325,3 +325,5 @@ ARCHIVER_DEBUG=1 archiver run db_mysite
 ## License
 
 MIT
+
+Made by [AmirHossein Soleimani (s7net)](https://s7net.ir).
